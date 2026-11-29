@@ -182,7 +182,7 @@
    "label": "Reopen lead/deal on new communication"
   },
   {
-   "default": "1",
+   "default": "0",
    "description": "Email each sales user a summary of their follow-ups, replies, new assignments and tasks at about 8 AM their time",
    "fieldname": "enable_morning_digest",
    "fieldtype": "Check",

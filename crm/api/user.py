@@ -4,8 +4,6 @@ from frappe.auth import LoginAttemptTracker
 from frappe.rate_limiter import rate_limit
 from frappe.utils.password import check_password, update_password
 
-from crm.fcrm.doctype.crm_dashboard.home_scope import SALES_ROLES
-
 FLOW_ROLE = "Flow User"
 
 
@@ -259,11 +257,7 @@ def validate_no_role_profile(user_doc):
 
 
 def add_flow_role_on_joining(user_doc):
-	"""Flow is on for everyone who joins the CRM. Only joining gives the role, so a user an admin
-	took it from does not get it back on a later role change. Frappe v16 has no Flow."""
-	joining = not any(row.role in SALES_ROLES for row in user_doc.roles)
-	if joining and frappe.db.exists("Role", FLOW_ROLE):
-		user_doc.append_roles(FLOW_ROLE)
+	"""Keep Flow access separate from CRM membership. Administrators grant it explicitly."""
 
 
 def remove_roles(self, *roles):

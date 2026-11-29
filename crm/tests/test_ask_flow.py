@@ -80,10 +80,10 @@ class TestFlowRoleOnJoining(IntegrationTestCase):
 	def new_user(self):
 		return make_plain_user(f"flow-{frappe.generate_hash(length=6)}@example.com").name
 
-	def test_joining_the_crm_gives_flow(self):
+	def test_joining_the_crm_does_not_grant_flow(self):
 		user = self.new_user()
 		update_user_role(user, "Sales User")
-		self.assertIn(FLOW_ROLE, user_roles(user))
+		self.assertNotIn(FLOW_ROLE, user_roles(user))
 
 	def test_a_role_change_does_not_give_flow_back(self):
 		user = self.new_user()
@@ -92,19 +92,27 @@ class TestFlowRoleOnJoining(IntegrationTestCase):
 		update_user_role(user, "Sales Manager")
 		self.assertNotIn(FLOW_ROLE, user_roles(user))
 
-	def test_accepting_an_invitation_gives_flow(self):
+	def test_accepting_an_invitation_does_not_grant_flow(self):
 		email = f"flow-{frappe.generate_hash(length=6)}@example.com"
 		with patch.object(frappe, "sendmail"):
 			invitation = frappe.get_doc(doctype="CRM Invitation", email=email, role="Sales User").insert(
 				ignore_permissions=True
 			)
 		invitation.accept()
-		self.assertIn(FLOW_ROLE, user_roles(email))
+		self.assertNotIn(FLOW_ROLE, user_roles(email))
 
-	def test_patch_gives_flow_to_sales_users_who_joined_before_it(self):
+	def test_patch_preserves_existing_sales_and_outsider_roles(self):
 		user = self.new_user()
 		frappe.get_doc("User", user).add_roles("Sales User")
 		outsider = self.new_user()
+		existing = self.new_user()
+		frappe.get_doc("User", existing).add_roles("Sales User", FLOW_ROLE)
+		before = {name: sorted(user_roles(name)) for name in (user, outsider, existing)}
 		give_sales_users_flow_role()
-		self.assertIn(FLOW_ROLE, user_roles(user))
+		give_sales_users_flow_role()
+		self.assertEqual(
+			{name: sorted(user_roles(name)) for name in (user, outsider, existing)}, before
+		)
+		self.assertNotIn(FLOW_ROLE, user_roles(user))
 		self.assertNotIn(FLOW_ROLE, user_roles(outsider))
+		self.assertIn(FLOW_ROLE, user_roles(existing))

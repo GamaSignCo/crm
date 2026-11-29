@@ -18,8 +18,12 @@
         <p class="text-p-base text-ink-gray-6">
           {{
             shareSalesRecords
-              ? __('Sales Users can work on all Leads and Deals. The hierarchy still applies to managers.')
-              : __('Restrict visibility of Leads and Deals based on a reporting tree.')
+              ? __(
+                  'Sales Users can work on all Leads and Deals. The hierarchy still applies to managers.',
+                )
+              : __(
+                  'Restrict visibility of Leads and Deals based on a reporting tree.',
+                )
           }}
         </p>
       </div>
@@ -46,13 +50,23 @@
       class="mx-2 flex items-center justify-between gap-4 rounded border border-outline-gray-2 p-4"
     >
       <div class="flex flex-col gap-1">
-        <span class="text-p-base font-medium">{{ __('Share Leads and Deals with Sales Team') }}</span>
+        <span class="text-p-base font-medium">{{
+          __('Share Leads and Deals with Sales Team')
+        }}</span>
         <span class="text-p-sm text-ink-gray-6">
-          {{ __('Allow Sales Users to view and edit colleagues’ Leads and Deals.') }}
+          {{
+            __(
+              'Allow Sales Users to view and edit colleagues’ Leads and Deals.',
+            )
+          }}
         </span>
       </div>
       <Button
-        :label="shareSalesRecords ? __('Disable team access') : __('Enable team access')"
+        :label="
+          shareSalesRecords
+            ? __('Disable team access')
+            : __('Enable team access')
+        "
         :disabled="!canEdit"
         :loading="fcrmSettings.setValue.loading"
         @click="toggleTeamAccess"
@@ -163,7 +177,7 @@
     <Teleport to="body">
       <div
         v-if="dragLabel"
-        class="fixed pointer-events-none px-2 py-1 rounded-md bg-gray-900 text-white text-xs shadow-lg"
+        class="fixed z-[60] pointer-events-none px-2 py-1 rounded-5 bg-gray-900 text-white text-xs shadow-lg"
         :style="{
           top: `${dragState.y + 25}px`,
           left: `${dragState.x - 25}px`,
@@ -194,18 +208,22 @@
         />
       </template>
     </Dialog>
-    <Dialog v-model:open="showRemoveDialog" :size="'md'">
-      <template #body>
+    <Dialog v-model:open="showRemoveDialog" :size="'md'" bare>
+      <template #default>
         <div class="bg-surface-elevation-2 px-4 pb-6 pt-5 sm:px-6">
           <div class="mb-4 flex items-center justify-between">
-            <h3 class="text-3xl-semibold leading-6 text-ink-gray-9">
-              {{ __('Delete') }}
-            </h3>
-            <Button
-              variant="ghost"
-              icon="lucide-x"
-              @click="showRemoveDialog = false"
-            />
+            <Dialog.Title as-child>
+              <h3 class="text-3xl-semibold leading-6 text-ink-gray-9">
+                {{ __('Delete') }}
+              </h3>
+            </Dialog.Title>
+            <Dialog.Close as-child>
+              <Button
+                :aria-label="__('Close')"
+                variant="ghost"
+                icon="lucide-x"
+              />
+            </Dialog.Close>
           </div>
           <div class="text-ink-gray-5 text-base">
             <template v-if="checkTargetChild">
@@ -313,7 +331,9 @@ const fcrmSettings = createDocumentResource({
 const hierarchyEnabled = computed(
   () => !!fcrmSettings.doc?.enable_sales_hierarchy,
 )
-const shareSalesRecords = computed(() => !!fcrmSettings.doc?.share_sales_records)
+const shareSalesRecords = computed(
+  () => !!fcrmSettings.doc?.share_sales_records,
+)
 
 function toggleTeamAccess() {
   fcrmSettings.setValue.submit(
@@ -326,7 +346,7 @@ const nodes = createListResource({
   doctype: DOCTYPE,
   fields: ['name', 'user', 'full_name', 'reports_to', 'is_group'],
   orderBy: 'lft asc',
-  pageLength: 0,
+  pageLength: 99999,
   auto: true,
 })
 

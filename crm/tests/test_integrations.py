@@ -1,16 +1,27 @@
 # Copyright (c) 2024, Frappe Technologies Pvt. Ltd. and Contributors
 # See license.txt
 
+from unittest.mock import patch
+
 import frappe
+from frappe.utils import add_to_date
 
 from crm.integrations.api import (
 	add_note_to_call_log,
 	add_task_to_call_log,
+	find_contact_by_phone_number,
+	find_contact_lead_or_deal_from_number,
 	get_contact_by_phone_number,
 	get_contact_lead_or_deal_from_number,
 	get_user_default_calling_medium,
 	is_call_integration_enabled,
 	set_default_calling_medium,
+)
+from crm.integrations.exotel.handler import (
+	EXOTEL_CALL_STATUSES,
+	get_call_log_status,
+	handle_request,
+	normalize_call_status,
 )
 from crm.tests import CRMTestCase as FrappeTestCase
 
@@ -496,6 +507,144 @@ class TestIntegrations(FrappeTestCase):
 		self.assertIsNone(doctype)
 
 
+class TestExotelCallStatus(FrappeTestCase):
+	"""Exotel reports status in its own vocabulary, CRM Call Log status is a Select."""
+
+	def get_status_options(self):
+		return frappe.get_meta("CRM Call Log").get_field("status").options.split("\n")
+
+	def test_every_mapped_status_is_a_valid_option(self):
+		"""Whatever we map to has to exist in the Select, or the call log won't save"""
+		options = self.get_status_options()
+		for status in EXOTEL_CALL_STATUSES.values():
+			self.assertIn(status, options)
+
+	def test_normalize_call_status_handles_exotel_casing(self):
+		self.assertEqual(normalize_call_status("no-answer"), "No Answer")
+		self.assertEqual(normalize_call_status("in-progress"), "In Progress")
+		self.assertEqual(normalize_call_status("No_Answer"), "No Answer")
+		self.assertEqual(normalize_call_status(" Completed "), "Completed")
+		self.assertEqual(normalize_call_status("cancelled"), "Canceled")
+
+	def test_normalize_call_status_treats_empty_values_as_unset(self):
+		"""A leg that never connected has no status, rather than an unknown one"""
+		for status in (None, "", "null", "NULL", "undefined"):
+			self.assertIsNone(normalize_call_status(status))
+
+	def test_normalize_call_status_logs_unknown_status(self):
+		"""An unknown status means the mapping is stale, so leave a trace instead of guessing"""
+		# Error Log may live outside the main database, so delete through the document API
+		for name in frappe.get_all(
+			"Error Log", filters={"method": "Unknown Exotel call status"}, pluck="name"
+		):
+			frappe.delete_doc("Error Log", name, ignore_permissions=True)
+
+		self.assertIsNone(normalize_call_status("some-new-exotel-status"))
+
+		error_logs = frappe.get_all(
+			"Error Log", filters={"method": "Unknown Exotel call status"}, pluck="error"
+		)
+		self.assertEqual(len(error_logs), 1)
+		self.assertIn("some-new-exotel-status", error_logs[0])
+
+	def test_incoming_no_answer_without_matching_call_type(self):
+		"""The status reported in #824, which used to be passed through as "no-answer" """
+		status = get_call_log_status({"CallType": "client-hangup", "DialCallStatus": "no-answer"})
+		self.assertEqual(status, "No Answer")
+
+		status = get_call_log_status({"Status": "no-answer"})
+		self.assertEqual(status, "No Answer")
+
+	def test_incoming_null_status_is_unset(self):
+		"""Caller hung up before any agent leg connected"""
+		status = get_call_log_status({"CallType": "client-hangup", "DialCallStatus": "null"})
+		self.assertIsNone(status)
+
+	def test_first_event_without_status_still_creates_call_log(self):
+		"""Status is mandatory on the call log, but a status-less first event must not be dropped.
+
+		Frappe fills an unset Select with its first option on insert, so the log
+		comes out as "Initiated" rather than failing the mandatory check.
+		"""
+		call_sid = "test-exotel-no-status"
+		frappe.db.delete("CRM Call Log", {"id": call_sid})
+		frappe.db.set_single_value("CRM Exotel Settings", "enabled", 1)
+		frappe.db.set_single_value("CRM Exotel Settings", "webhook_verify_token", "test-token")
+		self.addCleanup(frappe.db.delete, "CRM Call Log", {"id": call_sid})
+
+		request = frappe._dict(args={"key": "test-token"}, headers={})
+		with patch.object(frappe.local, "request", request, create=True):
+			handle_request(
+				CallSid=call_sid,
+				Direction="incoming",
+				CallFrom="+0987654321",
+				To="+1234567890",
+				DialWhomNumber="+1234567890",
+				CallType="client-hangup",
+				DialCallStatus="null",
+			)
+
+		self.assertEqual(frappe.db.get_value("CRM Call Log", {"id": call_sid}, "status"), "Initiated")
+
+	def test_incoming_call_type_overrides_are_preserved(self):
+		cases = [
+			({"CallType": "incomplete", "DialCallStatus": "no-answer"}, "No Answer"),
+			({"CallType": "incomplete", "DialCallStatus": "failed"}, "Failed"),
+			({"CallType": "client-hangup", "DialCallStatus": "canceled"}, "Canceled"),
+			# a completed call is completed regardless of what the leg reported
+			({"CallType": "completed", "DialCallStatus": "busy"}, "Completed"),
+			# busy means it is still ringing on another leg
+			({"CallType": "incomplete", "DialCallStatus": "busy"}, "Ringing"),
+		]
+		for payload, expected in cases:
+			with self.subTest(payload=payload):
+				self.assertEqual(get_call_log_status(payload), expected)
+
+	def test_dial_call_status_takes_precedence_over_status(self):
+		payload = {"DialCallStatus": "completed", "Status": "no-answer"}
+		self.assertEqual(get_call_log_status(payload), "Completed")
+
+	def test_outgoing_statuses_are_mapped(self):
+		cases = [
+			("completed", "Completed"),
+			("in-progress", "In Progress"),
+			("no-answer", "No Answer"),
+			("failed", "Failed"),
+			# these used to fall through and be passed on as-is
+			("canceled", "Canceled"),
+			("queued", "Queued"),
+			("ringing", "Ringing"),
+			("initiated", "Initiated"),
+			# busy means it is still ringing on another leg
+			("busy", "Ringing"),
+		]
+		for direction in ("outbound-api", "outbound-dial"):
+			for reported, expected in cases:
+				with self.subTest(direction=direction, status=reported):
+					status = get_call_log_status({"Status": reported}, direction=direction)
+					self.assertEqual(status, expected)
+
+	def test_every_status_is_valid_or_unset(self):
+		"""No payload should ever produce a status the Select would reject"""
+		options = self.get_status_options()
+		payloads = [
+			{},
+			{"Status": "null"},
+			{"Status": "some-new-exotel-status"},
+			{"CallType": "client-hangup", "DialCallStatus": "null"},
+		]
+		for reported in EXOTEL_CALL_STATUSES:
+			payloads.append({"Status": reported})
+			payloads.append({"CallType": "incomplete", "DialCallStatus": reported})
+
+		for direction in ("inbound", "outbound-api", "outbound-dial"):
+			for payload in payloads:
+				with self.subTest(direction=direction, payload=payload):
+					status = get_call_log_status(payload, direction=direction)
+					if status is not None:
+						self.assertIn(status, options)
+
+
 def create_test_call_log(**kwargs):
 	"""Helper function to create a CRM Call Log for testing"""
 	import uuid
@@ -516,3 +665,211 @@ def create_test_call_log(**kwargs):
 	call_log = frappe.get_doc(data)
 	call_log.insert()
 	return call_log
+
+
+class TestExotelRealtimeRouting(FrappeTestCase):
+	def setUp(self):
+		frappe.db.set_single_value("CRM Exotel Settings", "enabled", 1)
+		frappe.db.set_single_value("CRM Exotel Settings", "webhook_verify_token", "test-token")
+
+	def _exotel_call_recipients(self, args=None, **payload):
+		request = frappe._dict(args={"key": "test-token", **(args or {})}, headers={})
+		with (
+			patch.object(frappe.local, "request", request, create=True),
+			patch("frappe.publish_realtime") as publish,
+			patch.object(frappe.db, "commit"),
+		):
+			handle_request(**payload)
+		return [call.kwargs.get("user") for call in publish.call_args_list if call.args[0] == "exotel_call"]
+
+	def test_call_event_goes_only_to_the_agent_email(self):
+		recipients = self._exotel_call_recipients(
+			CallSid="test-routing-email", Status="free", AgentEmail="Administrator"
+		)
+		self.assertEqual(recipients, ["Administrator"])
+
+	def test_call_event_goes_to_the_agent_in_the_webhook_url(self):
+		recipients = self._exotel_call_recipients(
+			args={"agent": "Administrator"}, CallSid="test-routing-arg", Status="free"
+		)
+		self.assertEqual(recipients, ["Administrator"])
+
+	def test_call_event_is_not_broadcast_without_an_agent(self):
+		self.assertEqual(self._exotel_call_recipients(CallSid="test-routing-none", Status="free"), [])
+
+	def test_later_call_event_falls_back_to_the_agent_on_the_call_log(self):
+		call_sid = "test-routing-log"
+		frappe.db.delete("CRM Call Log", {"id": call_sid})
+		self.addCleanup(frappe.db.delete, "CRM Call Log", {"id": call_sid})
+
+		self._exotel_call_recipients(
+			CallSid=call_sid,
+			Direction="incoming",
+			CallFrom="+0987654321",
+			To="+1234567890",
+			DialWhomNumber="+1234567890",
+			AgentEmail="Administrator",
+		)
+		recipients = self._exotel_call_recipients(CallSid=call_sid, Direction="incoming", To="+1234567890")
+		self.assertEqual(recipients, ["Administrator"])
+
+
+EXOTEL_CALLER = "exotel-caller@example.com"
+WEBSITE_USER = "exotel-website-user@example.com"
+EXOPHONE = "+91 80000 00000"
+
+
+def make_user(email, role=None):
+	if frappe.db.exists("User", email):
+		return
+	user = frappe.get_doc(
+		{"doctype": "User", "email": email, "first_name": email.split("@")[0], "send_welcome_email": 0}
+	).insert(ignore_permissions=True)
+	if role:
+		user.add_roles(role)
+
+
+class TestExotelOutgoingCall(FrappeTestCase):
+	@classmethod
+	def setUpClass(cls):
+		super().setUpClass()
+		make_user(EXOTEL_CALLER, "Sales User")
+		make_user(WEBSITE_USER)
+
+	def setUp(self):
+		frappe.db.savepoint("test_exotel_call")
+		self.mock("crm.integrations.exotel.handler.is_integration_enabled", return_value=True)
+		self.mock("crm.integrations.exotel.handler.get_exotel_endpoint", return_value="https://exotel.test")
+		self.mock("crm.integrations.exotel.handler.get_all_exophones", return_value=[EXOPHONE])
+		self.mock("crm.integrations.exotel.handler.create_call_log")
+		self.post = self.mock("crm.integrations.exotel.handler.requests.post")
+		self.post.return_value.json.return_value = {"Call": {"Sid": "test-call"}}
+
+	def tearDown(self):
+		frappe.set_user("Administrator")
+		frappe.db.rollback(save_point="test_exotel_call")
+		super().tearDown()
+
+	def mock(self, target, **kwargs):
+		patcher = patch(target, **kwargs)
+		self.addCleanup(patcher.stop)
+		return patcher.start()
+
+	def call_as(self, user):
+		frappe.set_user(user)
+		return frappe.call(
+			"crm.integrations.exotel.handler.make_a_call",
+			to_number="+91 70000 00001",
+			from_number="+91 70000 00002",
+			caller_id=EXOPHONE,
+		)
+
+	def test_website_user_cannot_call(self):
+		with self.assertRaises(frappe.PermissionError):
+			self.call_as(WEBSITE_USER)
+		self.post.assert_not_called()
+
+	def test_sales_user_without_telephony_agent_cannot_call(self):
+		with self.assertRaises(frappe.ValidationError):
+			self.call_as(EXOTEL_CALLER)
+		self.post.assert_not_called()
+
+	def test_call_uses_numbers_from_telephony_agent(self):
+		frappe.get_doc(
+			{
+				"doctype": "CRM Telephony Agent",
+				"user": EXOTEL_CALLER,
+				"mobile_no": "+91 90000 00000",
+				"exotel_number": EXOPHONE,
+			}
+		).insert(ignore_permissions=True)
+
+		self.call_as(EXOTEL_CALLER)
+
+		data = self.post.call_args.kwargs["data"]
+		self.assertEqual(data["From"], "+91 90000 00000")
+		self.assertEqual(data["CallerId"], EXOPHONE)
+		self.assertEqual(data["To"], "+91 70000 00001")
+
+
+SALES_USER = "phone-lookup-rep@example.com"
+
+
+class TestPhoneLookupPermissions(FrappeTestCase):
+	@classmethod
+	def setUpClass(cls):
+		super().setUpClass()
+		if not frappe.db.exists("User", SALES_USER):
+			user = frappe.get_doc(
+				{
+					"doctype": "User",
+					"email": SALES_USER,
+					"first_name": "Phone Lookup Rep",
+					"send_welcome_email": 0,
+				}
+			).insert(ignore_permissions=True)
+			user.add_roles("Sales User")
+
+	def setUp(self):
+		frappe.db.savepoint("test_phone_lookup")
+		self.lead = frappe.get_doc(
+			{
+				"doctype": "CRM Lead",
+				"first_name": "Hidden",
+				"mobile_no": "+91 98765 11111",
+				"lead_owner": "Administrator",
+			}
+		).insert()
+
+	def tearDown(self):
+		frappe.set_user("Administrator")
+		frappe.db.rollback(save_point="test_phone_lookup")
+		super().tearDown()
+
+	def test_lookups_hide_a_lead_the_user_cannot_read(self):
+		frappe.set_user(SALES_USER)
+		self.assertFalse(frappe.has_permission("CRM Lead", "read", self.lead.name))
+
+		contact = get_contact_by_phone_number("+91 98765 11111")
+		self.assertNotIn("lead", contact)
+		self.assertNotIn("name", contact)
+		self.assertEqual(get_contact_lead_or_deal_from_number("+91 98765 11111"), (None, None))
+
+	def test_server_side_lookups_still_find_the_lead(self):
+		frappe.set_user(SALES_USER)
+
+		self.assertEqual(find_contact_by_phone_number("+91 98765 11111")["lead"], self.lead.name)
+		self.assertEqual(
+			find_contact_lead_or_deal_from_number("+91 98765 11111"), (self.lead.name, "CRM Lead")
+		)
+
+	def test_lookups_find_a_lead_the_user_can_read(self):
+		frappe.db.set_value("CRM Lead", self.lead.name, "lead_owner", SALES_USER)
+		frappe.set_user(SALES_USER)
+
+		self.assertEqual(get_contact_by_phone_number("+91 98765 11111")["lead"], self.lead.name)
+		self.assertEqual(
+			get_contact_lead_or_deal_from_number("+91 98765 11111"), (self.lead.name, "CRM Lead")
+		)
+
+	def test_lookups_skip_a_newer_hidden_lead_for_an_older_readable_one(self):
+		readable = frappe.get_doc(
+			{
+				"doctype": "CRM Lead",
+				"first_name": "Visible",
+				"mobile_no": "+91 98765 11111",
+				"lead_owner": SALES_USER,
+			}
+		).insert()
+		frappe.db.set_value(
+			"CRM Lead",
+			self.lead.name,
+			"modified",
+			add_to_date(readable.modified, hours=1),
+			update_modified=False,
+		)
+		frappe.set_user(SALES_USER)
+
+		self.assertEqual(find_contact_by_phone_number("+91 98765 11111")["lead"], self.lead.name)
+		self.assertEqual(get_contact_by_phone_number("+91 98765 11111")["lead"], readable.name)
+		self.assertEqual(get_contact_lead_or_deal_from_number("+91 98765 11111"), (readable.name, "CRM Lead"))

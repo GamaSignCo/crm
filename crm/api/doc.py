@@ -99,11 +99,16 @@ def get_filterable_fields(doctype: str):
 		{"fieldname": "modified", "fieldtype": "Datetime", "label": "Last Updated On"},
 	]
 
+	# nested set doctypes, found the same way frappe's boot builds `nested_set_doctypes`;
+	# Link fields to them can use the "descendants of" filter operators
+	tree_doctypes = set(frappe.get_all("DocField", {"fieldname": "lft"}, pluck="parent"))
+
 	for field in standard_fields + meta.get("fields", []):
 		if field.get("fieldname") not in restricted_fields and field.get("fieldtype") in allowed_fieldtypes:
 			field["name"] = field.get("fieldname")
 			field["label"] = _(field.get("label"))
 			field["value"] = field.get("fieldname")
+			field["is_tree"] = field.get("fieldtype") == "Link" and field.get("options") in tree_doctypes
 			fields.append(field)
 
 	return fields
@@ -204,10 +209,16 @@ def get_quick_filters(doctype: str, cached: bool = True):
 	return quick_filters
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def update_quick_filters(quick_filters: str, old_filters: str, doctype: str):
+	frappe.only_for(("System Manager", "Sales Manager"))
 	quick_filters = json.loads(quick_filters)
 	old_filters = json.loads(old_filters)
+
+	meta = frappe.get_meta(doctype)
+	for fieldname in {*quick_filters, *old_filters}:
+		if fieldname != "name" and not meta.get_field(fieldname):
+			frappe.throw(_("{0} is not a field of {1}").format(fieldname, doctype))
 
 	new_filters = [filter for filter in quick_filters if filter not in old_filters]
 	removed_filters = [filter for filter in old_filters if filter not in quick_filters]
@@ -253,6 +264,41 @@ def update_in_standard_filter(fieldname, doctype, value):
 		)
 
 
+def apply_comments_filter(doctype, filters):
+	"""Match the Comments filter against the Comment doctype instead of `_comments`.
+
+	`_comments` is a cache Frappe keeps on the parent doc and it only stores the
+	first ~100 characters of each comment, so `like` on it misses later text.
+	"""
+	value = filters.get("_comments")
+	if not isinstance(value, list | tuple) or len(value) != 2:
+		return
+
+	operator, text = str(value[0]).lower(), value[1]
+	if operator not in ("like", "not like"):
+		return
+
+	commented = frappe.get_all(
+		"Comment",
+		filters={"reference_doctype": doctype, "comment_type": "Comment", "content": ["like", text]},
+		pluck="reference_name",
+		distinct=True,
+		limit_page_length=0,
+	)
+	filters.pop("_comments")
+
+	if "name" not in filters:
+		filters["name"] = ["in" if operator == "like" else "not in", commented]
+		return
+
+	# a "name" filter is already set, keep it and combine both
+	scoped = set(
+		frappe.get_all(doctype, filters={"name": filters["name"]}, pluck="name", limit_page_length=0)
+	)
+	names = scoped & set(commented) if operator == "like" else scoped - set(commented)
+	filters["name"] = ["in", list(names)]
+
+
 @frappe.whitelist()
 def get_data(
 	doctype: str,
@@ -296,12 +342,17 @@ def get_data(
 		default_filters = frappe.parse_json(default_filters)
 		filters.update(default_filters)
 
+	apply_comments_filter(doctype, filters)
+
 	is_default = True
 	data = []
 	_list = get_controller(doctype)
 	default_rows = []
+	default_column_keys = []
 	if hasattr(_list, "default_list_data"):
-		default_rows = _list.default_list_data().get("rows")
+		default_list_data = _list.default_list_data()
+		default_rows = default_list_data.get("rows")
+		default_column_keys = [column.get("key") for column in default_list_data.get("columns", [])]
 
 	meta = frappe.get_meta(doctype)
 
@@ -337,19 +388,23 @@ def get_data(
 			rows = default_rows
 			columns = _list.default_list_data().get("columns")
 
-		# check if rows has all keys from columns if not add them
+		visible_columns = []
 		for column in columns:
-			if column.get("key") not in rows:
-				rows.append(column.get("key"))
+			key = column.get("key")
+			# hidden fields are dropped unless the doctype lists them in its own defaults
+			column_meta = meta.get_field(key)
+			if column_meta and column_meta.get("hidden") and key not in default_column_keys:
+				continue
+
+			if key not in rows:
+				rows.append(key)
 			column["label"] = _(column.get("label"))
 
-			if column.get("key") == "_liked_by" and column.get("width") == "10rem":
+			if key == "_liked_by" and column.get("width") == "10rem":
 				column["width"] = "50px"
 
-			# remove column if column.hidden is True
-			column_meta = meta.get_field(column.get("key"))
-			if column_meta and column_meta.get("hidden"):
-				columns.remove(column)
+			visible_columns.append(column)
+		columns = visible_columns
 
 		# check if rows has group_by_field if not add it
 		if group_by_field and group_by_field not in rows:
@@ -357,6 +412,8 @@ def get_data(
 
 		if meta.track_seen and "_seen" not in rows:
 			rows.append("_seen")
+
+		add_task_all_day(doctype, rows)
 
 		data = (
 			frappe.get_list(
@@ -402,6 +459,8 @@ def get_data(
 			if field not in rows:
 				rows.append(field)
 
+		add_task_all_day(doctype, rows)
+
 		for kc in kanban_columns:
 			column_filters = {column_field: kc.get("name")}
 			order = kc.get("order")
@@ -409,14 +468,11 @@ def get_data(
 				column_data = []
 			else:
 				column_filters.update(filters.copy())
-				page_length = 20
-
-				if kc.get("page_length"):
-					page_length = kc.get("page_length")
+				column_page_length = kc.get("page_length", 20)
 
 				if order:
 					column_data = get_records_based_on_order(
-						doctype, rows, column_filters, page_length, order
+						doctype, rows, column_filters, column_page_length, order
 					)
 				else:
 					column_data = frappe.get_list(
@@ -424,7 +480,7 @@ def get_data(
 						fields=rows,
 						filters=convert_filter_to_tuple(doctype, column_filters),
 						order_by=order_by,
-						page_length=page_length,
+						page_length=column_page_length,
 					)
 
 				new_filters = filters.copy()
@@ -439,8 +495,7 @@ def get_data(
 				kc["all_count"] = all_count
 				kc["count"] = len(column_data)
 
-				for d in column_data:
-					getCounts(d, doctype)
+				set_activity_counts(column_data, doctype)
 
 			if order:
 				column_data = sorted(
@@ -544,6 +599,11 @@ def get_data(
 	}
 
 
+def add_task_all_day(doctype, rows):
+	if doctype == "CRM Task" and "due_date" in rows and "all_day" not in rows:
+		rows.append("all_day")
+
+
 def parse_list_data(data, doctype):
 	_list = get_controller(doctype)
 	if hasattr(_list, "parse_list_data"):
@@ -590,7 +650,7 @@ def get_records_based_on_order(doctype, rows, filters, page_length, order):
 
 
 @frappe.whitelist()
-def remove_assignments(doctype: str, name: str, assignees: str | list, ignore_permissions: bool = False):
+def remove_assignments(doctype: str, name: str, assignees: str | list):
 	assignees = frappe.parse_json(assignees)
 
 	if not assignees:
@@ -603,7 +663,6 @@ def remove_assignments(doctype: str, name: str, assignees: str | list, ignore_pe
 			todo=None,
 			assign_to=assign_to,
 			status="Cancelled",
-			ignore_permissions=ignore_permissions,
 		)
 
 
@@ -612,10 +671,16 @@ def add_seen(doctype: str, name: str):
 	doc = frappe.get_doc(doctype, name)
 	doc.check_permission("read")
 	doc.add_seen()
+	doc.add_viewed()
 
 
 @frappe.whitelist()
 def get_assigned_users(doctype: str, name: str | int, default_assigned_to: str | None = None):
+	frappe.get_doc(doctype, name).check_permission("read")
+	return get_assignees(doctype, name, default_assigned_to)
+
+
+def get_assignees(doctype, name, default_assigned_to=None):
 	assigned_users = frappe.get_all(
 		"ToDo",
 		fields=["allocated_to"],
@@ -651,37 +716,37 @@ def get_fields(doctype: str, allow_all_fieldtypes: bool = False):
 	return _fields
 
 
-def getCounts(d, doctype):
-	d["_email_count"] = (
-		frappe.db.count(
-			"Communication",
-			filters={
-				"reference_doctype": doctype,
-				"reference_name": d.get("name"),
-				"communication_type": "Communication",
-			},
+def set_activity_counts(rows, doctype):
+	# one grouped query per activity type instead of one query per card
+	names = [d.get("name") for d in rows]
+	if not names:
+		return rows
+
+	def count_by(activity_doctype, link_field, filters=None):
+		result = frappe.get_all(
+			activity_doctype,
+			filters={"reference_doctype": doctype, link_field: ["in", names], **(filters or {})},
+			fields=[link_field, COUNT_NAME],
+			group_by=link_field,
 		)
-		or 0
-	)
-	d["_email_count"] = d["_email_count"] + frappe.db.count(
+		return {r.get(link_field): r.total_count for r in result}
+
+	email_counts = count_by(
 		"Communication",
-		filters={
-			"reference_doctype": doctype,
-			"reference_name": d.get("name"),
-			"communication_type": "Automated Message",
-		},
+		"reference_name",
+		{"communication_type": ["in", ["Communication", "Automated Message"]]},
 	)
-	d["_comment_count"] = frappe.db.count(
-		"Comment",
-		filters={"reference_doctype": doctype, "reference_name": d.get("name"), "comment_type": "Comment"},
-	)
-	d["_task_count"] = frappe.db.count(
-		"CRM Task", filters={"reference_doctype": doctype, "reference_docname": d.get("name")}
-	)
-	d["_note_count"] = frappe.db.count(
-		"FCRM Note", filters={"reference_doctype": doctype, "reference_docname": d.get("name")}
-	)
-	return d
+	comment_counts = count_by("Comment", "reference_name", {"comment_type": "Comment"})
+	task_counts = count_by("CRM Task", "reference_docname")
+	note_counts = count_by("FCRM Note", "reference_docname")
+
+	for d in rows:
+		name = d.get("name")
+		d["_email_count"] = email_counts.get(name, 0)
+		d["_comment_count"] = comment_counts.get(name, 0)
+		d["_task_count"] = task_counts.get(name, 0)
+		d["_note_count"] = note_counts.get(name, 0)
+	return rows
 
 
 @frappe.whitelist()
@@ -691,6 +756,15 @@ def get_linked_docs_of_document(doctype: str, docname: str):
 	except frappe.DoesNotExistError:
 		return []
 
+	doc.check_permission("read")
+	return [
+		d
+		for d in get_linked_docs_data(doc)
+		if frappe.has_permission(d["reference_doctype"], "read", d["reference_docname"])
+	]
+
+
+def get_linked_docs_data(doc):
 	linked_docs = get_linked_docs(doc)
 	dynamic_linked_docs = get_dynamic_linked_docs(doc)
 
@@ -817,12 +891,16 @@ def delete_bulk_docs(doctype: str, items: str | list, delete_linked: bool = Fals
 		frappe.throw(_("Items must be a list"))
 
 	for doc in items:
+		if frappe.db.exists(doctype, doc):
+			frappe.get_doc(doctype, doc).check_permission("delete")
+
+	for doc in items:
 		try:
 			if not frappe.db.exists(doctype, doc):
 				frappe.log_error(f"Document {doctype} {doc} does not exist", "Bulk Delete Error")
 				continue
 
-			linked_docs = get_linked_docs_of_document(doctype, doc)
+			linked_docs = get_linked_docs_data(frappe.get_doc(doctype, doc))
 			for linked_doc in linked_docs:
 				if not linked_doc.get("reference_doctype") or not linked_doc.get("reference_docname"):
 					continue

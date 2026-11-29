@@ -1,7 +1,7 @@
 """Sales-team access to colleagues' CRM records is explicit and role-scoped."""
 
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import frappe
 
@@ -38,12 +38,31 @@ class TestSalesCollaboration(unittest.TestCase):
 		):
 			self.assertTrue(org_hierarchy.get_lead_permission_query_conditions("rep@example.com"))
 
-	def test_unrestricted_sales_user_other_permission_checks_do_not_query_empty_condition(self):
+	def test_team_sharing_does_not_bypass_other_permission_checks(self):
 		doc = frappe._dict(name="ANOTHER-SALESPERSON-RECORD")
 		with (
 			patch.object(org_hierarchy, "sales_team_shares_records", return_value=True),
 			patch.object(org_hierarchy.frappe, "get_roles", return_value=["Sales User"]),
+			patch.object(org_hierarchy, "hierarchy_enabled", return_value=False),
+			patch.object(org_hierarchy, "_permission_query_conditions") as conditions,
+			patch.object(org_hierarchy.frappe, "qb", new=MagicMock()) as qb,
 		):
+			query = qb.from_.return_value.select.return_value
+			query.where.return_value.where.return_value.limit.return_value.run.return_value = []
 			for permission in ("print", "email", "delete"):
-				self.assertTrue(org_hierarchy.has_deal_permission(doc, permission, "rep@example.com"))
-				self.assertTrue(org_hierarchy.has_lead_permission(doc, permission, "rep@example.com"))
+				self.assertFalse(org_hierarchy.has_deal_permission(doc, permission, "rep@example.com"))
+				self.assertFalse(org_hierarchy.has_lead_permission(doc, permission, "rep@example.com"))
+			self.assertEqual(conditions.call_count, 6)
+
+	def test_team_sharing_does_not_bypass_a_non_sales_users_filter(self):
+		with (
+			patch.object(org_hierarchy, "sales_team_shares_records", return_value=True),
+			patch.object(org_hierarchy.frappe, "get_roles", return_value=["Employee"]),
+			patch.object(
+				org_hierarchy, "_permission_query_conditions", return_value="restricted"
+			) as conditions,
+		):
+			self.assertEqual(
+				org_hierarchy.permission_query_conditions("outsider@example.com", "CRM Deal"), "restricted"
+			)
+			conditions.assert_called_once_with("outsider@example.com", "CRM Deal")

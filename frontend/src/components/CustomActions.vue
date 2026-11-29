@@ -4,10 +4,20 @@
       v-for="action in normalActions"
       :key="action.label"
       :label="action.label"
+      :class="isDriveAction(action) ? driveButton.className : undefined"
       @click="action.onClick(close)"
     >
-      <template v-if="action.icon" #prefix>
-        <FeatherIcon :name="action.icon" class="h-4 w-4" />
+      <template v-if="action.icon || isDriveAction(action)" #prefix>
+        <img
+          v-if="isDriveAction(action)"
+          :src="driveButton.icon"
+          class="gama-drive-icon"
+          width="18"
+          height="18"
+          alt=""
+          aria-hidden="true"
+        />
+        <Icon v-else :icon="action.icon" class="h-4 w-4" />
       </template>
     </Button>
   </template>
@@ -19,7 +29,7 @@
       <Dropdown v-slot="{ open }" :options="g.action">
         <Button
           :label="g.label"
-          :iconRight="open ? 'chevron-up' : 'chevron-down'"
+          :iconRight="open ? 'lucide-chevron-up' : 'lucide-chevron-down'"
         />
       </Dropdown>
     </div>
@@ -27,14 +37,30 @@
 </template>
 
 <script setup>
-import { computed } from 'vue'
+import { computed, shallowRef, watch } from 'vue'
 import { Dropdown } from 'frappe-ui'
+import Icon from '@/components/Icon.vue'
 import { isMobileView } from '@/composables/settings'
+import { spriteIcon } from '@/utils/spriteIcon'
 
 const props = defineProps({
   actions: { type: [Object, Array, undefined], default: () => [] },
   close: { type: Function, default: () => {} },
 })
+
+const driveButton = shallowRef(window.gama?.drive_button)
+const isDriveAction = (action) => driveButton.value?.matches(action)
+
+watch(
+  () => props.actions.some((action) => action.label === 'Drive'),
+  async (hasDriveAction) => {
+    if (!hasDriveAction || driveButton.value) return
+    const asset = '/assets/gama/js/drive_button.js?v=20261007'
+    await import(/* @vite-ignore */ asset)
+    driveButton.value = window.gama.drive_button
+  },
+  { immediate: true },
+)
 
 const normalActions = computed(() => {
   return props.actions.filter((action) => !action.group)
@@ -48,9 +74,10 @@ const groupedWithLabelActions = computed(() => {
     .forEach((action) => {
       let groupIndex = _actions.findIndex((a) => a.label === action.buttonLabel)
 
-      action.items = action.items.map((item) => {
+      action.options = (action.options || action.items).map((item) => {
         return {
           ...item,
+          icon: spriteIcon(item.icon),
           onClick: () => item.onClick(props.close),
         }
       })
@@ -75,10 +102,10 @@ const groupedActions = computed(() => {
     _actions.push({
       group: __('Actions'),
       hideLabel: true,
-      items: _normalActions.map((action) => ({
+      options: _normalActions.map((action) => ({
         label: action.label,
         onClick: () => action.onClick(props.close),
-        icon: action.icon,
+        icon: spriteIcon(action.icon),
       })),
     })
   }
@@ -91,9 +118,10 @@ const groupedActions = computed(() => {
   props.actions
     .filter((action) => action.group && !action.buttonLabel)
     .forEach((action) => {
-      action.items = action.items.map((item) => {
+      action.options = (action.options || action.items).map((item) => {
         return {
           ...item,
+          icon: spriteIcon(item.icon),
           onClick: () => item.onClick(props.close),
         }
       })

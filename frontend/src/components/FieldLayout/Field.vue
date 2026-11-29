@@ -6,17 +6,25 @@
         field.fieldtype != 'Button' &&
         field.fieldtype != 'HTML'
       "
-      class="mb-2 text-sm text-ink-gray-5"
+      class="mb-2 flex items-center justify-between gap-2 text-sm text-ink-gray-5"
     >
-      {{ __(field.label) }}
-      <span
-        v-if="
-          field.reqd ||
-          (field.mandatory_depends_on && field.mandatory_via_depends_on)
-        "
-        class="text-ink-red-5"
-        >*</span
-      >
+      <span>
+        {{ __(field.label) }}
+        <span
+          v-if="
+            field.reqd ||
+            (field.mandatory_depends_on && field.mandatory_via_depends_on)
+          "
+          class="text-ink-red-4"
+          >*</span
+        >
+      </span>
+      <Tooltip v-if="isEnriched" :text="__('Enriched from website')">
+        <span
+          class="lucide-zap size-3 shrink-0 text-ink-blue-5"
+          :aria-label="__('Enriched from website')"
+        />
+      </Tooltip>
     </div>
     <FormControl
       v-if="
@@ -35,6 +43,7 @@
           'HTML',
           'Geolocation',
           'Text Editor',
+          'Table',
         ].includes(field.fieldtype)
       "
       v-model="data[field.fieldname]"
@@ -50,6 +59,17 @@
       :doctype="field.options"
       :parentDoctype="doctype"
       :parentFieldname="field.fieldname"
+      :readOnly="Boolean(field.read_only || field.disabled)"
+    />
+    <Select
+      v-else-if="field.fieldtype === 'Select' && hasOptionIcons"
+      v-model="data[field.fieldname]"
+      class="w-full"
+      :options="field.options"
+      :placeholder="getPlaceholder(field)"
+      :disabled="Boolean(field.disabled)"
+      :description="field.description"
+      @update:modelValue="(e) => fieldChange(e, field)"
     />
     <FormControl
       v-else-if="field.fieldtype === 'Select'"
@@ -67,28 +87,32 @@
         <IndicatorIcon :class="field.prefix" />
       </template>
     </FormControl>
-    <div v-else-if="field.fieldtype == 'Check'" class="flex items-center gap-2">
-      <FormControl
-        v-model="data[field.fieldname]"
-        class="form-control"
-        type="checkbox"
-        :disabled="Boolean(field.disabled)"
-        :description="field.description"
-        @change="(e) => fieldChange(e.target.checked, field)"
-      />
-      <label
-        class="text-sm text-ink-gray-5"
-        @click="
-          () => {
-            if (!Boolean(field.disabled)) {
-              fieldChange(!data[field.fieldname], field)
+    <div v-else-if="field.fieldtype == 'Check'">
+      <div class="flex items-center gap-2">
+        <FormControl
+          v-model="data[field.fieldname]"
+          class="form-control"
+          type="checkbox"
+          :disabled="Boolean(field.disabled)"
+          @change="(e) => fieldChange(e.target.checked, field)"
+        />
+        <label
+          class="text-sm text-ink-gray-5"
+          @click="
+            () => {
+              if (!Boolean(field.disabled)) {
+                fieldChange(!data[field.fieldname], field)
+              }
             }
-          }
-        "
-      >
-        {{ __(field.label) }}
-        <span v-if="field.mandatory" class="text-ink-red-6">*</span>
-      </label>
+          "
+        >
+          {{ __(field.label) }}
+          <span v-if="field.mandatory" class="text-ink-red-5">*</span>
+        </label>
+      </div>
+      <p v-if="field.description" class="mt-1.5 text-p-sm text-ink-gray-5">
+        {{ __(field.description) }}
+      </p>
     </div>
     <div
       v-else-if="['Link', 'Dynamic Link'].includes(field.fieldtype)"
@@ -161,29 +185,29 @@
     />
     <TimePicker
       v-else-if="field.fieldtype === 'Time'"
-      :value="data[field.fieldname]"
+      :model-value="data[field.fieldname]"
       :format="getFormat('', '', false, true, false)"
       :placeholder="getPlaceholder(field)"
       :disabled="Boolean(field.disabled)"
-      input-class="border-none"
+      class="border-none"
       @change="(v) => fieldChange(v, field)"
     />
     <DateTimePicker
       v-else-if="field.fieldtype === 'Datetime'"
-      :value="data[field.fieldname]"
+      :model-value="data[field.fieldname]"
       :format="getFormat('', '', true, true, false)"
       :placeholder="getPlaceholder(field)"
       :disabled="Boolean(field.disabled)"
-      input-class="border-none"
+      class="border-none"
       @change="(v) => fieldChange(v, field)"
     />
     <DatePicker
       v-else-if="field.fieldtype === 'Date'"
-      :value="data[field.fieldname]"
+      :model-value="data[field.fieldname]"
       :format="getFormat('', '', true, false, false)"
       :placeholder="getPlaceholder(field)"
       :disabled="Boolean(field.disabled)"
-      input-class="border-none"
+      class="border-none"
       @change="(v) => fieldChange(v, field)"
     />
     <FormControl
@@ -280,6 +304,9 @@
       v-else-if="field.fieldtype === 'Text Editor'"
       :value="data[field.fieldname]"
       :placeholder="getPlaceholder(field)"
+      :mentions="isNote"
+      :bubbleMenu="isNote"
+      :editorClass="isNote ? '!min-h-[16rem]' : ''"
       :disabled="Boolean(field.disabled)"
       @change="(v) => fieldChange(v, field)"
     />
@@ -337,6 +364,7 @@ import ButtonControl, {
 import EditIcon from '@/components/Icons/EditIcon.vue'
 import IndicatorIcon from '@/components/Icons/IndicatorIcon.vue'
 import ArrowUpRightIcon from '@/components/Icons/ArrowUpRightIcon.vue'
+import TaskPriorityIcon from '@/components/Icons/TaskPriorityIcon.vue'
 import UserAvatar from '@/components/UserAvatar.vue'
 import TableMultiselectInput from '@/components/Controls/TableMultiselectInput.vue'
 import Link from '@/components/Controls/Link.vue'
@@ -354,18 +382,22 @@ import { getMeta } from '@/stores/meta'
 import {
   parseLinkFilters,
   applyStateFieldOptions,
+  isDocumentReadOnly,
 } from '@/utils/fieldTransforms'
 import { isFetchedFromLink } from '@/utils/fetchFrom'
 import { usersStore } from '@/stores/users'
 import { useDocument } from '@/data/document'
+import { injectEnrichedFieldnames } from '@/data/enrichedFields'
+
 import {
   Combobox,
+  Select,
   Tooltip,
   DatePicker,
   DateTimePicker,
   TimePicker,
 } from 'frappe-ui'
-import { computed, provide, inject, ref } from 'vue'
+import { computed, provide, inject, ref, h, unref } from 'vue'
 
 const props = defineProps({
   field: { type: Object, required: true },
@@ -373,9 +405,19 @@ const props = defineProps({
 
 const data = inject('data')
 const doctype = inject('doctype')
+const isNote = computed(() => unref(doctype) === 'FCRM Note')
 const docname = inject('docname', null)
 const preview = inject('preview')
 const isGridRow = inject('isGridRow')
+// Provided by the Data tab, and empty for any other record, so the icon
+// never shows in a modal's fields (Quick Entry, layout preview).
+const enrichedFieldnames = injectEnrichedFieldnames(doctype, docname)
+const isEnriched = computed(
+  () =>
+    !preview &&
+    !isGridRow &&
+    enrichedFieldnames.value.has(props.field.fieldname),
+)
 
 // Guard getMeta — skip when doctype is empty (inline/standalone mode)
 let getFormattedPercent, getFormattedFloat, getFormattedCurrency
@@ -395,6 +437,7 @@ let triggerOnChange
 let triggerButton
 let parentDoc
 const formDocument = ref(null)
+const documentPermissions = ref(null)
 
 // Standalone mode: context injected from FieldLayout when context prop is set
 const standaloneContext = inject('fieldLayoutContext', null)
@@ -433,10 +476,12 @@ if (standaloneContext) {
     triggerOnRowAdd,
     triggerOnRowRemove,
     document: doc,
+    permissions,
   } = useDocument(doctype, resolvedName)
   triggerOnChange = trigger
   triggerButton = triggerBtn
   formDocument.value = doc
+  documentPermissions.value = permissions
 
   provide('triggerOnChange', triggerOnChange)
   provide('triggerButton', triggerButton)
@@ -509,6 +554,14 @@ const field = computed(() => {
     if (field.options[0].value !== '' && !field.reqd) {
       field.options.unshift({ label: '', value: '' })
     }
+
+    if (doctype === 'CRM Task' && field.fieldname === 'priority') {
+      field.options = field.options.map((option) => ({
+        ...option,
+        label: option.value ? option.label : __('No priority'),
+        icon: () => h(TaskPriorityIcon, { priority: option.value }),
+      }))
+    }
   }
 
   if (field.fieldtype === 'Link' && field.options === 'User') {
@@ -539,10 +592,12 @@ const field = computed(() => {
   // Script overrides for read_only take priority over depends_on
   const scriptReadOnly = overrides?.read_only
   const effectiveReadOnly =
-    scriptReadOnly !== undefined
+    (documentPermissions.value &&
+      isDocumentReadOnly(data.value, documentPermissions.value.data)) ||
+    (scriptReadOnly !== undefined
       ? scriptReadOnly
       : field.read_only ||
-        (field.read_only_depends_on && read_only_via_depends_on)
+        (field.read_only_depends_on && read_only_via_depends_on))
 
   // Script overrides for depends_on visibility
   const scriptHidden = overrides?.hidden
@@ -570,6 +625,10 @@ const field = computed(() => {
   _field.visible = isFieldVisible(_field, scriptHidden)
   return _field
 })
+
+const hasOptionIcons = computed(() =>
+  field.value.options?.some?.((option) => option.icon),
+)
 
 function isFieldVisible(field, scriptHidden) {
   if (preview.value) return true

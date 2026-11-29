@@ -1,4 +1,6 @@
 import functools
+import re
+from email.utils import parseaddr
 
 import frappe
 import phonenumbers
@@ -141,6 +143,11 @@ def sales_user_only(fn: callable) -> callable:
 	return wrapper
 
 
+def is_unattended() -> bool:
+	flags = frappe.flags
+	return bool(flags.in_import or flags.in_patch or flags.in_install or flags.in_migrate)
+
+
 def is_frappe_version(version: str, above: bool = False, below: bool = False):
 	from frappe.pulse.utils import get_frappe_version
 
@@ -214,6 +221,9 @@ def create_lead_from_incoming_email(doc: Communication, method: str | None = Non
 	if frappe.db.exists("CRM Lead", {"email": doc.sender}):
 		return
 
+	if _is_automated_email_sender(doc.sender):
+		return
+
 	lead = frappe.new_doc("CRM Lead")
 	lead.email = doc.sender
 
@@ -233,6 +243,42 @@ def create_lead_from_incoming_email(doc: Communication, method: str | None = Non
 	doc.reference_doctype = "CRM Lead"
 	doc.reference_name = lead.name
 	doc.save(ignore_permissions=True)
+
+
+_AUTOMATED_SENDER_LOCAL_PARTS = frozenset(
+	{
+		"no-reply",
+		"noreply",
+		"no_reply",
+		"donotreply",
+		"do-not-reply",
+		"do_not_reply",
+		"mailer-daemon",
+		"mailer_daemon",
+		"postmaster",
+	}
+)
+
+
+def _is_automated_email_sender(sender: str | None) -> bool:
+	"""Newsletters and machine mail should not become CRM Leads.
+
+	Communication does not store the raw headers, so Auto-Submitted and
+	List-Unsubscribe cannot be checked here. The local-part is the signal
+	that is always on the document.
+	"""
+	if not sender or "@" not in sender:
+		return False
+
+	# Communication.sender may be "Notifications <no-reply@example.com>".
+	match = re.search(r"<?([^<>\s]+@[^<>\s]+)>?", sender)
+	address = match.group(1) if match else sender
+	local = address.split("@", 1)[0].strip().lower()
+	local = re.sub(r"\+.*$", "", local)
+	if local in _AUTOMATED_SENDER_LOCAL_PARTS:
+		return True
+	# Prefixed machine addresses such as sc-noreply@google.com.
+	return local.endswith(("-noreply", "_noreply", "-no-reply", "_no-reply"))
 
 
 def on_comment_insert(doc: Comment, method: str | None = None):
@@ -264,6 +310,8 @@ def on_communication_update(doc: Communication, method: str | None = None):
 	if doc.reference_doctype not in ["CRM Lead", "CRM Deal"]:
 		return
 
+	_record_email_interaction(doc)
+
 	should_update_modified = _should_update_modified(doc)
 	status = _get_communication_status(doc)
 
@@ -288,4 +336,34 @@ def on_communication_update(doc: Communication, method: str | None = None):
 		doc.reference_name,
 		values,
 		update_modified=False,
+	)
+
+
+def _record_email_interaction(doc: Communication):
+	# Circular import: crm.api imports crm.utils.
+	from crm.api.interactions import record
+
+	direction = {"Received": "Inbound", "Sent": "Outbound"}.get(doc.sent_or_received)
+	if doc.communication_type != "Communication" or not direction or frappe.flags.crm_automated_email:
+		return
+	record(
+		doc.reference_doctype,
+		doc.reference_name,
+		direction,
+		doc.communication_date or doc.creation,
+		_email_reply(doc) if direction == "Inbound" else None,
+	)
+
+
+def _email_reply(doc: Communication):
+	from crm.api.reply_alerts import Reply
+
+	sender_name, sender_email = parseaddr(doc.sender or "")
+	return Reply(
+		channel="Email",
+		source_doctype=doc.doctype,
+		source_name=doc.name,
+		sender_name=doc.sender_full_name or sender_name or sender_email,
+		preview=doc.subject,
+		sender_user=sender_email and frappe.db.get_value("User", {"email": sender_email}),
 	)

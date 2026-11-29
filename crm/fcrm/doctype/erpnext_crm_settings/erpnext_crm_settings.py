@@ -2,6 +2,7 @@
 # For license information, please see license.txt
 
 import json
+from urllib.parse import urlencode
 
 import frappe
 from frappe import _
@@ -341,7 +342,8 @@ def get_erpnext_site_client(erpnext_crm_settings):
 def get_local_customer(crm_deal: str):
 	customer = frappe.db.exists("Customer", {"crm_deal": crm_deal})
 	if not customer:
-		customer = frappe.db.get_value("CRM Deal", crm_deal, "erpnext_customer")
+		linked = frappe.db.get_value("CRM Deal", crm_deal, "erpnext_customer")
+		customer = frappe.db.exists("Customer", linked) if linked else None
 	return customer
 
 
@@ -368,6 +370,90 @@ def get_customer_link(crm_deal: str):
 		_log_and_throw(
 			"Error while fetching customer in ERPNext, check error log for more details",
 			f"Error while fetching customer in remote site: {erpnext_crm_settings.erpnext_site_url}",
+		)
+
+
+def _quotation_permission(ptype: str) -> bool:
+	"""Integration on and, same-site, the user holds `ptype` on ERPNext Quotation (remote is API-key governed)."""
+	settings = frappe.get_single("ERPNext CRM Settings")
+	if not settings.enabled:
+		return False
+	if settings.is_erpnext_in_different_site:
+		return True
+	return bool(frappe.has_permission("Quotation", ptype=ptype))
+
+
+@frappe.whitelist()
+def can_view_quotations():
+	"""Tab gate: whoever can READ ERPNext Quotations sees the deal Quotations tab."""
+	return _quotation_permission("read")
+
+
+@frappe.whitelist()
+def can_create_quotations():
+	"""Create Quotation action gate: whoever can CREATE ERPNext Quotations sees the button."""
+	return _quotation_permission("create")
+
+
+QUOTATION_LIST_FIELDS = ["name", "status", "grand_total", "currency", "transaction_date", "valid_till"]
+
+
+@frappe.whitelist()
+def get_deal_quotations(crm_deal: str):
+	"""ERPNext Quotations linked to a deal, for the deal's Quotations tab."""
+	if not isinstance(crm_deal, str):
+		frappe.throw(_("Invalid deal"), frappe.ValidationError)
+	settings = frappe.get_single("ERPNext CRM Settings")
+	if not settings.enabled:
+		return []
+	# viewer must be able to read the deal AND read ERPNext Quotations (same gate as the tab)
+	if not frappe.has_permission("CRM Deal", doc=crm_deal):
+		frappe.throw(_("Not permitted"), frappe.PermissionError)
+	if not settings.is_erpnext_in_different_site and not frappe.has_permission("Quotation", ptype="read"):
+		return []
+
+	if not settings.is_erpnext_in_different_site:
+		# get_list (not get_all) so per-document Quotation permissions are enforced.
+		rows = frappe.get_list(
+			"Quotation",
+			filters={"crm_deal": crm_deal},
+			fields=QUOTATION_LIST_FIELDS,
+			order_by="modified desc",
+			limit_page_length=0,
+		)
+		for row in rows:
+			row["url"] = get_url_to_form("Quotation", row["name"])
+		return rows
+
+	client = get_erpnext_site_client(settings)
+	try:
+		rows = client.get_list(
+			"Quotation",
+			filters={"crm_deal": crm_deal},
+			fields=QUOTATION_LIST_FIELDS,
+			order_by="modified desc",
+			limit_page_length=0,
+		)
+	except Exception:
+		_log_and_throw(
+			"Error while fetching quotations in ERPNext, check error log for more details",
+			f"Error while fetching quotations in remote site: {settings.erpnext_site_url}",
+		)
+	for row in rows:
+		row["url"] = f"{settings.erpnext_site_url}/app/quotation/{row['name']}"
+	return rows
+
+
+def notify_deal_quotation_change(doc, method=None):
+	"""Push a realtime event so an open deal's Quotations tab refreshes live (same-site)."""
+	crm_deal = doc.get("crm_deal")
+	if crm_deal:
+		frappe.publish_realtime(
+			"crm_quotation_update",
+			{"crm_deal": crm_deal},
+			doctype="CRM Deal",
+			docname=crm_deal,
+			after_commit=True,
 		)
 
 
@@ -404,7 +490,7 @@ def get_quotation_url(crm_deal: str, organization: str | None = None):
 		}
 
 	# Filter out None values and build query string
-	query_string = "&".join(f"{key}={value}" for key, value in params.items() if value is not None)
+	query_string = urlencode({key: value for key, value in params.items() if value is not None})
 
 	return f"{base_url}?{query_string}"
 
@@ -567,6 +653,11 @@ def get_deal_from_sales_order(doc):
 
 
 def create_customer_from_deal(doc, erpnext_crm_settings):
+	if not erpnext_crm_settings.is_erpnext_in_different_site:
+		customer = get_local_customer(doc.name)
+		if customer:
+			frappe.db.set_value("CRM Deal", doc.name, "erpnext_customer", customer)
+			return customer
 	contacts = get_contacts(doc)
 	address = get_organization_address(doc.organization)
 
@@ -605,7 +696,11 @@ def create_customer_from_deal(doc, erpnext_crm_settings):
 			if doc.industry and not frappe.db.exists("Industry Type", doc.industry):
 				customer_data["industry"] = ""
 
-			customer_name = create_customer(customer_data)
+			creators = frappe.get_hooks("crm_local_customer_creation")
+			if creators:
+				customer_name = frappe.get_attr(creators[-1])(doc, customer_data)
+			else:
+				customer_name = create_customer(customer_data)
 		else:
 			client = get_erpnext_site_client(erpnext_crm_settings)
 
@@ -629,7 +724,7 @@ def create_customer_from_deal(doc, erpnext_crm_settings):
 
 	if customer_name:
 		frappe.db.set_value("CRM Deal", doc.name, "erpnext_customer", customer_name)
-		frappe.publish_realtime("crm_customer_created")
+		frappe.publish_realtime("crm_customer_created", user=frappe.session.user)
 
 	return customer_name
 
@@ -650,26 +745,29 @@ def get_crm_form_script():
 		})
 	}
 	setActions() {
-		// Add Create Quotation Button
-		this.actions.push({
-			label: __("Create Quotation"),
-			onClick: () => {
-				call(
-					"crm.fcrm.doctype.erpnext_crm_settings.erpnext_crm_settings.get_quotation_url",
-					{
-						crm_deal: this.doc.name,
-						organization: this.doc.organization
-					}
-				).then((quotation_url) => {
-					if (quotation_url) {
-						window.open(quotation_url, '_blank');
-					} else {
-						toast.error("Error while creating quotation in ERPNext");
-					}
-				}).catch((e) => {
-					toast.error(e.messages[0] || "Error while creating quotation in ERPNext. Check error log in ERPNext for more details");
-				});
-			}
+		// Create Quotation button, only for users who can create ERPNext Quotations
+		call("crm.fcrm.doctype.erpnext_crm_settings.erpnext_crm_settings.can_create_quotations").then((canCreate) => {
+			if (!canCreate) return
+			this.actions.push({
+				label: __("Create Quotation"),
+				onClick: () => {
+					call(
+						"crm.fcrm.doctype.erpnext_crm_settings.erpnext_crm_settings.get_quotation_url",
+						{
+							crm_deal: this.doc.name,
+							organization: this.doc.organization
+						}
+					).then((quotation_url) => {
+						if (quotation_url) {
+							window.open(quotation_url, '_blank');
+						} else {
+							toast.error("Error while creating quotation in ERPNext");
+						}
+					}).catch((e) => {
+						toast.error(e.messages[0] || "Error while creating quotation in ERPNext. Check error log in ERPNext for more details");
+					});
+				}
+			})
 		})
 
 		// Add View Customer Button

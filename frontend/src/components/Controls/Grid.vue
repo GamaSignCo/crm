@@ -6,28 +6,29 @@
 
     <div
       v-if="fields?.length"
-      class="rounded border border-outline-elevation-2"
+      class="rounded-4 border border-outline-elevation-2"
     >
       <!-- Header -->
       <div
         class="grid-header flex items-center rounded-t-[7px] bg-surface-gray-2 text-ink-gray-5 truncate"
       >
         <div
-          class="inline-flex items-center justify-center border-r border-outline-gray-2 h-8 p-2 w-12"
+          class="inline-flex items-center justify-center border-r border-outline-gray-2 h-8 p-2 w-12 shrink-0"
         >
           <Checkbox
+            v-if="!readOnly"
             class="cursor-pointer duration-300"
             :modelValue="allRowsSelected"
             @click.stop="toggleSelectAllRows($event.target.checked)"
           />
         </div>
         <div
-          class="inline-flex items-center justify-center border-r border-outline-gray-2 py-2 px-1 w-12"
+          class="inline-flex items-center justify-center border-r border-outline-gray-2 py-2 px-1 w-12 shrink-0"
         >
-          {{ __('Number') }}
+          {{ __('No.') }}
         </div>
         <div
-          class="grid w-full truncate"
+          class="grid w-full min-w-0 truncate"
           :style="{ gridTemplateColumns: gridTemplateColumns }"
         >
           <div
@@ -47,15 +48,16 @@
                 field.reqd ||
                 (field.mandatory_depends_on && field.mandatory_via_depends_on)
               "
-              class="text-ink-red-5"
+              class="text-ink-red-4"
               >*</span
             >
           </div>
         </div>
-        <div class="flex items-center justify-center w-12">
+        <div class="flex items-center justify-center w-12 shrink-0">
           <Button
+            v-if="!readOnly"
             :tooltip="__('Edit Grid Fields')"
-            class="rounded !bg-surface-gray-2 border-0 !text-ink-gray-5"
+            class="rounded-4 !bg-surface-gray-2 border-0 !text-ink-gray-5"
             variant="outline"
             icon="lucide-settings"
             @click="showGridFieldsEditorModal = true"
@@ -70,35 +72,37 @@
           :delay="isTouchScreenDevice() ? 200 : 0"
           group="rows"
           item-key="name"
+          :disabled="readOnly"
           @end="reorder"
         >
           <template #item="{ element: row, index }">
             <div
-              class="grid-row flex cursor-pointer items-center border-b border-outline-elevation-2 bg-surface-modals last:rounded-b last:border-b-0"
+              class="grid-row flex cursor-pointer items-center border-b border-outline-elevation-2 bg-surface-elevation-2 last:rounded-b-4 last:border-b-0"
               @click.stop="
                 () => {
-                  if (!gridSettings.editable_grid) {
+                  if (!readOnly && !gridSettings.editable_grid) {
                     showRowList[index] = true
                   }
                 }
               "
             >
               <div
-                class="grid-row-checkbox inline-flex h-9.5 items-center bg-surface-base justify-center border-r border-outline-elevation-2 p-2 w-12"
+                class="grid-row-checkbox inline-flex h-9.5 items-center bg-surface-base justify-center border-r border-outline-elevation-2 p-2 w-12 shrink-0"
               >
                 <Checkbox
+                  v-if="!readOnly"
                   class="cursor-pointer duration-300"
                   :modelValue="selectedRows.has(row.name)"
                   @click.stop="toggleSelectRow(row)"
                 />
               </div>
               <div
-                class="flex h-9.5 items-center justify-center bg-surface-base border-r border-outline-elevation-2 py-2 px-1 text-sm text-ink-gray-8 w-12"
+                class="flex h-9.5 items-center justify-center bg-surface-base border-r border-outline-elevation-2 py-2 px-1 text-sm text-ink-gray-8 w-12 shrink-0"
               >
                 {{ index + 1 }}
               </div>
               <div
-                class="grid w-full h-9.5"
+                class="grid w-full min-w-0 h-9.5"
                 :style="{ gridTemplateColumns: gridTemplateColumns }"
               >
                 <template
@@ -207,26 +211,26 @@
                       </div>
                       <TimePicker
                         v-else-if="field.fieldtype === 'Time'"
-                        :value="row[field.fieldname]"
+                        :model-value="row[field.fieldname]"
                         variant="outline"
                         :format="getFormat('', '', false, true, false)"
-                        input-class="border-none text-sm text-ink-gray-8"
+                        class="border-none text-sm text-ink-gray-8"
                         @change="(v) => fieldChange(v, field, row)"
                       />
                       <DatePicker
                         v-else-if="field.fieldtype === 'Date'"
-                        :value="row[field.fieldname]"
+                        :model-value="row[field.fieldname]"
                         variant="outline"
                         :format="getFormat('', '', true, false, false)"
-                        input-class="border-none text-sm text-ink-gray-8"
+                        class="border-none text-sm text-ink-gray-8"
                         @change="(v) => fieldChange(v, field, row)"
                       />
                       <DateTimePicker
                         v-else-if="field.fieldtype === 'Datetime'"
-                        :value="row[field.fieldname]"
+                        :model-value="row[field.fieldname]"
                         variant="outline"
                         :format="getFormat('', '', true, true, false)"
-                        input-class="border-none text-sm text-ink-gray-8"
+                        class="border-none text-sm text-ink-gray-8"
                         @change="(v) => fieldChange(v, field, row)"
                       />
                       <FormControl
@@ -415,17 +419,20 @@
                   </div>
                 </template>
               </div>
-              <div class="edit-row flex items-center justify-center w-12">
+              <div
+                class="edit-row flex items-center justify-center w-12 shrink-0"
+              >
                 <Button
+                  v-if="!readOnly"
                   :tooltip="__('Edit Row')"
-                  class="rounded border-0 !text-ink-gray-7"
+                  class="rounded-4 border-0 !text-ink-gray-7"
                   variant="outline"
                   :icon="EditIcon"
                   @click="showRowList[index] = true"
                 />
               </div>
               <GridRowModal
-                v-if="showRowList[index]"
+                v-if="!readOnly && showRowList[index]"
                 v-model="showRowList[index]"
                 v-model:showGridRowFieldsModal="showGridRowFieldsModal"
                 :index="index"
@@ -441,13 +448,13 @@
 
       <div
         v-else
-        class="flex flex-col items-center rounded p-5 text-sm text-ink-gray-5"
+        class="flex flex-col items-center rounded-4 p-5 text-sm text-ink-gray-5"
       >
         {{ __('No Data') }}
       </div>
     </div>
 
-    <div v-if="fields?.length" class="mt-2 flex flex-row gap-2">
+    <div v-if="!readOnly && fields?.length" class="mt-2 flex flex-row gap-2">
       <Button
         v-if="showDeleteBtn"
         :label="__('Delete')"
@@ -458,13 +465,13 @@
       <Button :label="__('Add Row')" @click="addRow" />
     </div>
     <GridRowFieldsModal
-      v-if="showGridRowFieldsModal"
+      v-if="!readOnly && showGridRowFieldsModal"
       v-model="showGridRowFieldsModal"
       :doctype="doctype"
       :parentDoctype="parentDoctype"
     />
     <GridFieldsEditorModal
-      v-if="showGridFieldsEditorModal"
+      v-if="!readOnly && showGridFieldsEditorModal"
       v-model="showGridFieldsEditorModal"
       :doctype="doctype"
       :parentDoctype="parentDoctype"
@@ -522,6 +529,7 @@ const props = defineProps({
   parentDoctype: { type: String, required: true },
   parentFieldname: { type: String, required: true },
   overrides: { type: Object, default: () => ({}) },
+  readOnly: { type: Boolean, default: false },
 })
 
 const restrictedFieldTypes = [
@@ -574,6 +582,8 @@ function getRowFieldObj(field, row) {
   let merged = { ...field }
   if (colOverrides) Object.assign(merged, colOverrides)
   if (rowOverrides) Object.assign(merged, rowOverrides)
+
+  if (props.readOnly) merged.read_only = true
 
   merged.disabled = Boolean(merged.read_only || isFetchedFromLink(merged, row))
   return merged
@@ -694,6 +704,7 @@ const toggleSelectRow = (row) => {
 }
 
 const addRow = () => {
+  if (props.readOnly) return
   const newRow = {}
   allFields.value?.forEach((field) => {
     if (field.fieldtype === 'Check') {
@@ -718,6 +729,7 @@ const addRow = () => {
 }
 
 const deleteRows = () => {
+  if (props.readOnly) return
   rows.value = rows.value.filter((row) => !selectedRows.has(row.name))
   triggerOnRowRemove(selectedRows, rows.value)
 
@@ -726,12 +738,14 @@ const deleteRows = () => {
 }
 
 const reorder = () => {
+  if (props.readOnly) return
   rows.value.forEach((row, index) => {
     row.idx = index + 1
   })
 }
 
 async function handleButtonClick(field, row) {
+  if (props.readOnly) return
   if (typeof field.click === 'function') {
     await field.click(row)
   } else {
@@ -740,6 +754,7 @@ async function handleButtonClick(field, row) {
 }
 
 function fieldChange(value, field, row) {
+  if (props.readOnly) return
   value = Array.isArray(value)
     ? value
     : typeof value === 'object' && value !== null && 'value' in value

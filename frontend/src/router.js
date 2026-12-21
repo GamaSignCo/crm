@@ -1,4 +1,5 @@
 import { createRouter, createWebHistory, START_LOCATION } from 'vue-router'
+import { call } from 'frappe-ui'
 import { usersStore } from '@/stores/users'
 import { sessionStore } from '@/stores/session'
 import { viewsStore } from '@/stores/views'
@@ -153,7 +154,9 @@ async function mobileHomeRoute() {
   await views.promise
 
   const defaultView = getDefaultView()
-  return defaultView ? viewRoute(defaultView) : { name: 'Leads' }
+  return authorizedResourceRoute(
+    defaultView ? viewRoute(defaultView) : { name: 'Leads' },
+  )
 }
 
 async function landingPageRoute() {
@@ -162,7 +165,17 @@ async function landingPageRoute() {
 
   const { views } = viewsStore()
   await views.promise
-  return landingRoute(page, views.data, (name) => router.hasRoute(name))
+  const target = landingRoute(page, views.data, (name) => router.hasRoute(name))
+  return target ? authorizedResourceRoute(target) : null
+}
+
+async function authorizedResourceRoute(target) {
+  const name = await call('crm.api.session.get_default_route', {
+    preferred: target.name,
+  })
+  return name === target.name
+    ? target
+    : { name, params: { viewType: 'list' } }
 }
 
 let router = createRouter({

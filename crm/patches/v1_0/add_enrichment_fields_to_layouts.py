@@ -7,6 +7,10 @@ can't see what enrichment writes. This patch injects any missing enrichment fiel
 into the relevant Side Panel / Data Fields / Quick Entry layouts. Idempotent: a
 field already present anywhere in the layout (or absent from the doctype) is left
 untouched.
+
+Company fork policy: existing layouts are preserved unless the site configuration
+explicitly sets ``crm_update_existing_enrichment_layouts`` to true. Fresh installs
+already use the updated defaults from ``crm/install.py``.
 """
 
 import json
@@ -53,6 +57,10 @@ def _visible_columns(layout):
 
 
 def execute():
+	# Existing layouts belong to the site administrator, not release migrations.
+	if not frappe.conf.get("crm_update_existing_enrichment_layouts"):
+		return
+
 	for name in TARGET_LAYOUTS:
 		if not frappe.db.exists("CRM Fields Layout", name):
 			continue

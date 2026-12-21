@@ -16,7 +16,7 @@
       ref="autocomplete"
       :button-id="controlId"
       v-model="value"
-      :options="options.data"
+      :options="options"
       :size="attrs.size || 'sm'"
       :variant="props.variant"
       :placeholder="attrs.placeholder"
@@ -79,9 +79,18 @@
 <script setup>
 import Autocomplete from '@/components/frappe-ui/Autocomplete.vue'
 import { isTranslatable } from '@/utils'
+import { LinkSearch } from '@/utils/linkSearch'
 import { watchDebounced } from '@vueuse/core'
 import { createResource } from 'frappe-ui'
-import { useAttrs, computed, ref, useId } from 'vue'
+import {
+  useAttrs,
+  computed,
+  reactive,
+  ref,
+  useId,
+  watch,
+  onBeforeUnmount,
+} from 'vue'
 
 const props = defineProps({
   doctype: { type: String, required: true },
@@ -115,7 +124,6 @@ const value = computed({
 })
 
 const autocomplete = ref(null)
-const text = ref('')
 
 // Compared by content: callers often pass inline objects, which are new on
 // every parent render and would otherwise force a reload each time.
@@ -123,41 +131,50 @@ const searchSource = computed(() =>
   JSON.stringify([props.doctype, props.filters]),
 )
 
+// Each request owns its resource so concurrent fields cannot share mutable results.
+const search = reactive(
+  new LinkSearch((request) => createResource(request).fetch()),
+)
+
+// Clear synchronously, before the debounced request can display the previous party.
+watch(
+  searchSource,
+  () => {
+    selectedOption.value = null
+    search.invalidate()
+  },
+  { flush: 'sync' },
+)
+onBeforeUnmount(() => search.invalidate())
+
 // One watcher, so a field sends one search when it mounts instead of one per
 // watched value. A new doctype or filter always searches again; new text only
 // searches if it differs from the last search.
 watchDebounced(
   () => [autocomplete.value?.query || '', searchSource.value],
   ([query, source], [, previousSource] = []) => {
-    text.value = query
     reload(query, source !== previousSource)
   },
   { debounce: 300, immediate: true },
 )
 
-const options = createResource({
-  url: 'frappe.desk.search.search_link',
-  cache: [props.doctype, text.value, props.hideMe, props.filters],
-  // GET so the browser can reuse a search for the 60s the endpoint allows
-  method: 'GET',
-  params: searchParams(text.value, props.filters),
-  transform: (data) => {
-    let allData = data.map((option) => {
-      return {
-        label: option.label || option.value,
-        value: option.value,
-        description: stripHtml(option.description),
-      }
-    })
-    retainSelectedOption(allData)
-    if (!props.hideMe && props.doctype == 'User') {
-      allData.unshift({
-        label: '@me',
-        value: '@me',
-      })
+const options = computed(() => {
+  if (!search.data) return []
+  let allData = search.data.map((option) => {
+    return {
+      label: option.label || option.value,
+      value: option.value,
+      description: stripHtml(option.description),
     }
-    return allData
-  },
+  })
+  retainSelectedOption(allData)
+  if (!props.hideMe && props.doctype == 'User') {
+    allData.unshift({
+      label: '@me',
+      value: '@me',
+    })
+  }
+  return allData
 })
 
 function stripHtml(html) {
@@ -176,29 +193,12 @@ function retainSelectedOption(options) {
   options.unshift(selected)
 }
 
-function reload(val, force = false) {
-  if (!props.doctype) return
-  if (
-    !force &&
-    options.data?.length &&
-    val === options.params?.txt &&
-    props.doctype === options.params?.doctype
-  )
-    return
-
-  options.update({ params: searchParams(val, props.filters) })
-  options.reload()
-}
-
-// A GET request sends every param as text, so filters go as JSON; without
-// this an object filter would arrive as "[object Object]".
-function searchParams(txt, filters) {
-  const params = { txt, doctype: props.doctype }
-  if (filters) {
-    params.filters =
-      typeof filters === 'string' ? filters : JSON.stringify(filters)
+async function reload(val = '', force = false) {
+  try {
+    await search.load(props.doctype, val, props.filters, force)
+  } catch {
+    // The resource reports the error. Keep results empty instead of restoring old choices.
   }
-  return params
 }
 
 function clearValue(close) {

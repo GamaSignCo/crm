@@ -363,7 +363,8 @@ def get_erpnext_site_client(erpnext_crm_settings):
 def get_local_customer(crm_deal: str):
 	customer = frappe.db.exists("Customer", {"crm_deal": crm_deal})
 	if not customer:
-		customer = frappe.db.get_value("CRM Deal", crm_deal, "erpnext_customer")
+		linked = frappe.db.get_value("CRM Deal", crm_deal, "erpnext_customer")
+		customer = frappe.db.exists("Customer", linked) if linked else None
 	return customer
 
 
@@ -694,6 +695,11 @@ def get_deal_from_sales_order(doc):
 
 
 def create_customer_from_deal(doc, erpnext_crm_settings):
+	if not erpnext_crm_settings.is_erpnext_in_different_site:
+		customer = get_local_customer(doc.name)
+		if customer:
+			frappe.db.set_value("CRM Deal", doc.name, "erpnext_customer", customer)
+			return customer
 	contacts = get_contacts(doc)
 	address = get_organization_address(doc.organization)
 
@@ -732,7 +738,11 @@ def create_customer_from_deal(doc, erpnext_crm_settings):
 			if doc.industry and not frappe.db.exists("Industry Type", doc.industry):
 				customer_data["industry"] = ""
 
-			customer_name = create_customer(customer_data)
+			creators = frappe.get_hooks("crm_local_customer_creation")
+			if creators:
+				customer_name = frappe.get_attr(creators[-1])(doc, customer_data)
+			else:
+				customer_name = create_customer(customer_data)
 		else:
 			client = get_erpnext_site_client(erpnext_crm_settings)
 

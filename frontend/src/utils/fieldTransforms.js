@@ -188,3 +188,9 @@ export function findMissingMandatory(fields, doc, options = {}) {
 export function supportsTreeFilter(field) {
   return field?.fieldtype === 'Link' && Boolean(field.is_tree)
 }
+
+export function isDocumentReadOnly(doc, permissions) {
+  return Boolean(
+    doc?.name && !doc.__newDocument && !permissions?.permissions?.write,
+  )
+}
